@@ -11,6 +11,7 @@ import copy
 import mujoco
 import numpy as np
 import torch
+from mjlab.utils.lab_api.math import euler_xyz_from_quat
 from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
 
 from supermimic.models import Dynamics
@@ -26,6 +27,9 @@ from supermimic.tasks.task_spec import (
   TaskSpec,
   build_actor_obs_td,
 )
+
+
+DESTINATION_RADIUS_M = 0.6
 
 
 def create_wm_vis_model(base_model: mujoco.MjModel) -> mujoco.MjModel:
@@ -377,6 +381,7 @@ class SuperMimicViserViewer(SuperMimicViewerMixin, ViserPlayViewer):
     sim_context: SimContext,
     task_specs: list[TaskSpec],
     initial_task: str = "motion",
+    enable_waypoints: bool = False,
     **kwargs,
   ):
     super().__init__(env, actor, **kwargs)
@@ -391,12 +396,90 @@ class SuperMimicViserViewer(SuperMimicViewerMixin, ViserPlayViewer):
     self.setup_wm_visualizer(wm_vis_model, update_every_n_frames=2)
     self.motion_names = motion_names
     self._selected_clip_idx = 0
+    self._enable_waypoints = enable_waypoints
+    self._destination: tuple[float, float] | None = None
 
   def setup(self) -> None:
     super().setup()
     self._scene.camera_tracking_enabled = True
     self._setup_task_widgets()
     self._setup_motion_clip_widget()
+    if self._enable_waypoints:
+      self._setup_destination_widgets()
+
+  def _setup_destination_widgets(self) -> None:
+    with self._server.gui.add_folder("Destination"):
+      pick = self._server.gui.add_checkbox("Pick point on floor", initial_value=False)
+      clear = self._server.gui.add_button("Clear destination")
+    world_frame = self._scene.fixed_bodies_frame
+    marker = self._server.scene.add_icosphere(
+      f"{world_frame.name}/destination",
+      radius=0.09,
+      color=(255, 170, 0),
+      visible=False,
+    )
+    angles = np.linspace(0.0, 2.0 * np.pi, 65)
+    circle = np.stack(
+      (
+        DESTINATION_RADIUS_M * np.cos(angles),
+        DESTINATION_RADIUS_M * np.sin(angles),
+        np.full_like(angles, -0.08),
+      ),
+      axis=-1,
+    )
+    self._server.scene.add_line_segments(
+      f"{marker.name}/arrival-radius",
+      points=np.stack((circle[:-1], circle[1:]), axis=1),
+      colors=(255, 170, 0),
+    )
+
+    @self._server.scene.on_click()
+    def _(event) -> None:
+      if not pick.value or self.current_task != "velocity":
+        return
+      origin, direction = event.ray_origin, event.ray_direction
+      if abs(direction[2]) < 1e-6:
+        return
+      # Camera tracking translates the rendered world. Convert the clicked
+      # point back to simulation coordinates and keep the marker in that frame.
+      offset = world_frame.position
+      t = (offset[2] - origin[2]) / direction[2]
+      if t <= 0:
+        return
+      x, y = (origin[i] + t * direction[i] - offset[i] for i in range(2))
+      self._destination = (x, y)
+      marker.position = (x, y, 0.09)
+      marker.visible = True
+      pick.value = False
+
+    @clear.on_click
+    def _(_) -> None:
+      self._destination = None
+      marker.visible = False
+      pick.value = False
+
+  def _build_actor_goal(
+    self, curr_goals: torch.Tensor, aux_state: torch.Tensor
+  ) -> torch.Tensor:
+    destination = self._destination
+    if self.current_task != "velocity" or destination is None:
+      return super()._build_actor_goal(curr_goals, aux_state)
+
+    # Slow down as we approach the target and turn before walking forward.
+    delta = aux_state.new_tensor(destination) - aux_state[..., :2]
+    distance = torch.linalg.vector_norm(delta, dim=-1)
+    _, _, yaw = euler_xyz_from_quat(aux_state[..., 3:7])
+    heading_error = torch.atan2(delta[..., 1], delta[..., 0]) - yaw
+    heading_error = torch.atan2(heading_error.sin(), heading_error.cos())
+
+    task = self.task_specs["velocity"]
+    forward_spec, _, yaw_spec = task.goal_specs
+    forward = distance.clamp(max=min(0.75, forward_spec.max))
+    forward = forward * heading_error.cos().clamp(min=0.0)
+    yaw_rate = (2.0 * heading_error).clamp(min=yaw_spec.min, max=yaw_spec.max)
+    cmd = torch.stack((forward, torch.zeros_like(forward), yaw_rate), dim=-1)
+    cmd = torch.where((distance > DESTINATION_RADIUS_M).unsqueeze(-1), cmd, 0.0)
+    return task.build_inference_goal_obs(cmd)
 
   def _setup_task_widgets(self) -> None:
     """Task dropdown + one folder of widgets per task with raw goals."""

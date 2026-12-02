@@ -128,6 +128,7 @@ def play(task_id: str, cfg: PlayConfig) -> None:
       wm_vis_model=wm_vis_model,
       num_steps_rollout=cfg.num_steps_rollout,
       motion_names=motion_names,
+      enable_waypoints=runner_cfg.slot_mix.get("velocity", 0.0) > 0.0,
       sim_context=wm.sim_context,
       task_specs=actor.task_specs,
       initial_task=cfg.initial_task,
