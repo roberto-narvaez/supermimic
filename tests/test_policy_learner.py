@@ -98,6 +98,28 @@ def test_actor_critic_bootstraps_the_surviving_last_state():
   assert torch.isfinite(stats["Policy/value_function"])
 
 
+def test_regularizer_joins_the_actor_loss_and_reports_stats():
+  def pull_weight_to_one(actor: nn.Module, start: TensorDict):
+    assert start.batch_size == torch.Size([NUM_ENVS])
+    gap = (actor.weight - 1.0) ** 2
+    return 1e3 * gap, {"gap": gap.detach()}
+
+  actor = _DummyActor()
+  learner = BpttPolicyLearner(
+    actor,
+    _TwoStepEnv(),
+    BpttPolicyLearnerCfg(horizon=2, gamma=1.0),
+    regularizer=pull_weight_to_one,
+  )
+
+  stats = learner.update()
+
+  # The rollout gradient is zero (actor input is zero), so only the
+  # regularizer moves the weight, toward one.
+  assert stats["Policy/gap"].item() == pytest.approx(1.0)
+  assert 0.0 < actor.weight.item() < 1.0
+
+
 def test_gae_returns_discount_by_soft_done():
   returns = gae_returns(
     values=torch.zeros(2, 1),

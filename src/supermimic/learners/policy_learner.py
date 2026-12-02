@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -15,6 +16,14 @@ from supermimic.learners.learner_utils import (
   build_optimizers,
   graph_state,
 )
+
+ActorRegularizer = Callable[
+  [nn.Module, TensorDict], tuple[torch.Tensor, dict[str, torch.Tensor]]
+]
+"""``(actor, start) -> (loss, stats)``: an extra actor loss on a rollout's start
+batch (e.g. behaviour cloning on dataset actions), added to the rollout loss.
+It runs inside the captured update, so it must read only ``start`` and the
+actor's tensors."""
 
 
 @dataclass
@@ -66,10 +75,12 @@ class BpttPolicyLearner:
     wm_env: WorldModelEnv,
     cfg: BpttPolicyLearnerCfg,
     device: str = "cpu",
+    regularizer: ActorRegularizer | None = None,
   ):
     self.actor = policy
     self.wm_env = wm_env
     self.cfg = cfg
+    self.regularizer = regularizer
     self.actor_params = list(self.actor.parameters())
     self.actor_optimizers = build_optimizers(
       [self.actor], self.cfg.lr, betas=(0.9, self.cfg.beta2), device=device
@@ -114,6 +125,10 @@ class BpttPolicyLearner:
       obs = next_obs
     ret = ret + self._bootstrap(obs, survival, term_prob)
     loss = (-ret + aux_loss).mean()
+    reg_stats: dict[str, torch.Tensor] = {}
+    if self.regularizer is not None:
+      reg_loss, reg_stats = self.regularizer(self.actor, start)
+      loss = loss + reg_loss
     grad_norm = _optimize_step(
       self.actor_optimizers, loss, self.actor_params, 1.0, cfg.grad_clip_value
     )
@@ -122,6 +137,7 @@ class BpttPolicyLearner:
       "grad_norm": grad_norm,
       **self._fit_critic(rollout, obs),
       **getattr(self.actor, "auxiliary_stats", lambda: {})(),
+      **reg_stats,
     }
 
   def _bootstrap(
@@ -155,8 +171,9 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
     wm_env: WorldModelEnv,
     cfg: ActorCriticPolicyLearnerCfg,
     device: str = "cpu",
+    regularizer: ActorRegularizer | None = None,
   ):
-    super().__init__(policy, wm_env, cfg, device)
+    super().__init__(policy, wm_env, cfg, device, regularizer)
     self.critic = critic
     self.critic_optimizers = build_optimizers([critic], self.cfg.lr, device=device)
     self._v_max = self.wm_env.max_step_reward / (1 - self.cfg.gamma)

@@ -11,6 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "h5py>=3.16.0",
     "mjlab",
     "ruff>=0.14.10",
     "viser>=1.0.24",

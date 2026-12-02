@@ -99,6 +99,45 @@ class Dynamics(nn.Module):
     return [self.state_normalizer, self.action_normalizer]
 
 
+class GoalConditionedActor(nn.Module):
+  """Deterministic MLP actor on one flat observation key, tanh-bounded to [-1, 1].
+
+  The bound keeps actions inside the range the world model was trained on.
+  """
+
+  def __init__(
+    self,
+    obs_dim: int,
+    action_dim: int,
+    hidden_dims: tuple[int, ...],
+    obs_key: str = "actor",
+  ):
+    super().__init__()
+    self.obs_key = obs_key
+    self.obs_normalizer = _CudaGraphNormalization(obs_dim)
+    self.mlp = build_mlp(obs_dim, hidden_dims, output_dim=action_dim)
+
+  def forward(self, obs_td: TensorDict) -> torch.Tensor:
+    return self.act(obs_td[self.obs_key])
+
+  def act(self, obs: torch.Tensor) -> torch.Tensor:
+    """Action from the flat observation tensor (export / deployment path)."""
+    return torch.tanh(self.mlp(self.obs_normalizer(obs)))
+
+  @torch.jit.unused
+  def update_normalization(self, obs_td: TensorDict) -> None:
+    self.obs_normalizer.update(obs_td[self.obs_key])
+
+
+def build_normalized_mlp(
+  input_dim: int, hidden_dims: tuple[int, ...], output_dim: int
+) -> nn.Sequential:
+  """``build_mlp`` behind an input normalizer; ``model[0]`` is the normalizer."""
+  return nn.Sequential(
+    _CudaGraphNormalization(input_dim), build_mlp(input_dim, hidden_dims, output_dim)
+  )
+
+
 class MultiEncoderAE(nn.Module):
   """Per-task goal encoders + shared decoder, tanh-bounded latent.
 
