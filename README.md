@@ -112,6 +112,28 @@ episodes. `success_final` asks the cube to still be at the goal at the end;
 with `--chain-goals` a new target is set after each success held for
 `--hold-steps`, as the demos do, and `goals_reached_mean` counts them.
 
+To watch a policy in the simulator with Viser, the way `play.py` does for the
+humanoid, first export the run's world model, then start the viewer from the
+same environment as `eval_cube.py`, with `viser` and `mjviser` added:
+
+```bash
+uv run src/supermimic/scripts/export_cube_world_model.py \
+  logs/SuperMimic-Cube-OGBench/<RUN> --dataset <PATH>/cube_expert_2.h5
+python src/supermimic/scripts/play_cube.py logs/SuperMimic-Cube-OGBench/<RUN> --port 8080
+```
+
+The policy drives the simulator, and the world model, driven by the same
+policy from its own prediction, is drawn as a translucent ghost that resyncs
+to the simulator on reset, on each new target and every `--resync-steps`
+steps; turn Auto resync off (or pass `--no-auto-resync`) to let it imagine
+the whole episode from the reset. The floor patch marks where OGBench places
+the cube and samples targets, and the target block is drawn in green. The
+Policy tab pauses, steps and speeds up playback, resets episodes by seed,
+chains targets, sets them with sliders or by clicking the floor (kept inside
+the zone by default), and shows the predicted cube's error. The Rewards tab
+scores every simulator step with the run's training reward: running-mean bars
+per term, the step reward and returns, and plots of the last 200 steps.
+
 The full export is mostly pixels. To stage it on a cluster, copy just the
 columns the trainer reads:
 

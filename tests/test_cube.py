@@ -471,6 +471,39 @@ def test_policy_guard_rolls_back_in_place(dataset_path, eager):
   assert runner._last_snapshot == 5
 
 
+def test_viewer_reward_matches_training_reward():
+  from dataclasses import asdict
+
+  from supermimic.scripts.play_cube import reward_terms
+
+  torch.manual_seed(0)
+  rep, cfg = CubeRepresentation(dt=0.05), CubeRewardCfg()
+  state = _random_full_states(16) * 0.1
+  state[:, FULL["cube_pos"]] += torch.tensor([0.42, 0.0, 0.03])
+  state[:, FULL["effector_pos"]] += torch.tensor([0.42, 0.0, 0.05])
+  state[:, FULL["gripper_opening"]] = torch.rand(16, 1) * 0.58
+  goal = state[:, FULL["cube_pos"]] + torch.randn(16, 3) * 0.03
+  action, prev = torch.rand(16, 5) * 2 - 1, torch.rand(16, 5) * 2 - 1
+  support = rep.support(rep.represent(state))
+  bounds = torch.stack([support.mean(0) - 0.05, support.mean(0) + 0.05])
+  rep.set_statistics(rep.delta_scale, bounds)
+
+  expected = cube_reward_terms(rep, rep.represent(state), goal, action, prev, cfg)
+  for i in range(16):
+    got = reward_terms(
+      state[i].numpy(),
+      goal[i].numpy(),
+      action[i].numpy(),
+      prev[i].numpy(),
+      asdict(cfg),
+      bounds.numpy(),
+    )
+    assert list(got) == list(expected)
+    for name, value in got.items():
+      assert value == pytest.approx(expected[name][i].item(), rel=1e-4, abs=1e-6)
+  assert any(expected["support"] < 0)
+
+
 def test_onnx_policy_matches_actor(tmp_path):
   from onnx.reference import ReferenceEvaluator
 
