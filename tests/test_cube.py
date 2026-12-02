@@ -14,7 +14,7 @@ from supermimic.cube_layout import (
   fields_from_info,
 )
 from supermimic.cube_representation import PREDICTION_DIM, CubeRepresentation
-from supermimic.envs.cube_world_model_env import cube_observation
+from supermimic.envs.cube_world_model_env import _decay_grad, cube_observation
 from supermimic.runners.cube_exporter import export_cube_policy_onnx
 from supermimic.runners.cube_runner import (
   CubeRunner,
@@ -437,6 +437,38 @@ def test_bc_weight_zero_disables_regularizer(dataset_path, eager):
   assert runner.policy_learner.regularizer is None
   assert "bc" not in runner.wm_env.sample_initial_states().keys()
   assert "Policy/bc_mse" not in runner.policy_learner.update()
+
+
+def test_decay_grad_keeps_values_and_damps_each_step():
+  x = torch.randn(4, 3, requires_grad=True)
+  y = x
+  for _ in range(3):
+    y = _decay_grad(y, 0.5)
+  torch.testing.assert_close(y, x)
+  y.sum().backward()
+  torch.testing.assert_close(x.grad, torch.full_like(x, 0.5**3))
+
+
+def test_policy_guard_rolls_back_in_place(dataset_path, eager):
+  torch.manual_seed(0)
+  cfg = _runner_cfg(dataset_path)
+  cfg.rollback_bc_mse, cfg.snapshot_bc_mse, cfg.snapshot_interval = 1.0, 0.4, 10
+  runner = CubeRunner(cfg, device="cpu")
+  runner.policy_learner.update()  # creates the optimizer state
+  weight = next(runner.actor.parameters())
+  address, healthy = weight.data_ptr(), weight.detach().clone()
+
+  runner.guard_policy(5, {"Policy/bc_mse": torch.tensor(0.2)})
+  with torch.no_grad():
+    weight.add_(1.0)
+  runner.guard_policy(8, {"Policy/bc_mse": torch.tensor(0.3)})  # too soon
+  runner.guard_policy(9, {"Policy/bc_mse": torch.tensor(2.0)})
+
+  assert runner.rollbacks == 1
+  assert weight.data_ptr() == address
+  torch.testing.assert_close(weight.detach(), healthy)
+  runner.guard_policy(20, {"Policy/bc_mse": torch.tensor(0.5)})  # not healthy
+  assert runner._last_snapshot == 5
 
 
 def test_onnx_policy_matches_actor(tmp_path):

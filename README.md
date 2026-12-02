@@ -71,10 +71,21 @@ failed grasp or an empty gripper closing, and it learns that a closed gripper
 carries the cube. BPTT alone exploits this: such a policy closes the gripper
 short of the cube, scores 97% imagined success and 6% in the real simulator. A
 behaviour-cloning term on the dataset's actions anchors the policy
-(`--runner.bc-weight`, default 10; 0 disables it). During the first
+(`--runner.bc-weight`, default 3; 0 disables it). During the first
 `--runner.wm-warmup-iterations` iterations only the world model trains and the
 actor is behaviour-cloned (`--runner.bc-pretrain`); the policy then learns
 from imagination with the anchor in its loss.
+
+Backpropagating through the learned dynamics occasionally produces gradient
+spikes (1e5-1e6 against a typical ~1e2-1e3). Under one global clip they
+scaled the anchor away and collapsed the policy, so the cube defaults clip the
+imagination gradient on its own before adding the anchor's
+(`--runner.policy.rollout-grad-clip`), drop it when it exceeds 20 times a
+running mean of recent norms (`--runner.policy.rollout-grad-skip-ratio`), and
+restore the last healthy actor and critic when `Policy/bc_mse` jumps
+(`--runner.rollback-bc-mse`). With these, 20,000-iteration GPU runs no longer
+collapse and reach 4.5-4.9 goals per episode in the real simulator against
+3.4 for behaviour cloning.
 
 Logged metrics include the world model's open-loop error on held-out episodes
 (`WM/val_*`), imagined success of the current policy (`Imagined/*`, with

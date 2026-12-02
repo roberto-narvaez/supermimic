@@ -38,15 +38,27 @@ def build_optimizers(
 
 def _optimize_step(
   optimizers: Sequence[torch.optim.Optimizer],
-  loss: torch.Tensor,
+  loss: torch.Tensor | None,
   params: Iterable[torch.Tensor] | None = None,
   max_norm: float | None = None,
   clip_value: float = 0.0,
+  grads: Sequence[torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
-  """Run one optimizer step: zero_grad -> backward -> optional clip -> step."""
+  """Run one optimizer step: zero_grad -> backward -> optional clip -> step.
+
+  With ``grads`` (one per entry of ``params``) those gradients are applied
+  instead of backpropagating ``loss``.
+  """
   for optimizer in optimizers:
     optimizer.zero_grad(set_to_none=True)
-  loss.backward()
+  if grads is None:
+    assert loss is not None
+    loss.backward()
+  else:
+    assert params is not None
+    params = list(params)
+    for param, grad in zip(params, grads, strict=True):
+      param.grad = grad
   grad_norm = None
   if params is not None and max_norm is not None:
     # Don't set error_if_nonfinite=True: it forces a per-step CPU<->GPU sync.

@@ -40,6 +40,16 @@ def cube_observation(
   return torch.cat([rep_state, goal, goal - cube, last_action], dim=-1)
 
 
+def _decay_grad(x: torch.Tensor, decay: float) -> torch.Tensor:
+  """Identity forward; scales the gradient flowing back through ``x`` by ``decay``.
+
+  Applied to the state carried between imagined steps, so a gradient that
+  crosses k model steps is damped by ``decay**k`` and long chains through
+  sharp contact dynamics cannot explode.
+  """
+  return x.detach() + decay * (x - x.detach())
+
+
 def cube_observation_dim(num_actions: int) -> int:
   return REP_STATE_DIM + 2 * GOAL_DIM + num_actions
 
@@ -87,7 +97,10 @@ class CubeWorldModelEnv:
     reward_cfg: CubeRewardCfg,
     device: str = "cpu",
     with_bc: bool = False,
+    grad_decay: float = 1.0,
   ) -> None:
+    if not 0.0 < grad_decay <= 1.0:
+      raise ValueError(f"grad_decay must be in (0, 1], got {grad_decay}")
     self.dynamics = dynamics
     self.representation = representation
     self.dataset = dataset
@@ -95,6 +108,7 @@ class CubeWorldModelEnv:
     self.reward_cfg = reward_cfg
     self.device = device
     self.with_bc = with_bc
+    self.grad_decay = grad_decay
     self._num_actions = dynamics.num_actions
     # Analytic per-step reward ceiling: positive weights, dt-scaled.
     self.max_step_reward = representation.dt * reward_cfg.positive_weight_sum()
@@ -144,6 +158,9 @@ class CubeWorldModelEnv:
       self.reward_cfg,
     )
     reward = self.representation.dt * torch.stack(list(terms.values())).sum(0)
+    if self.grad_decay < 1.0:
+      next_aux = _decay_grad(next_aux, self.grad_decay)
+      next_rep = _decay_grad(next_rep, self.grad_decay)
     self.aux_state, self.rep_state, self.last_actions = next_aux, next_rep, actions
     return self.get_observations(), reward, torch.zeros_like(reward), terms
 

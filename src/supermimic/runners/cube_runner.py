@@ -82,7 +82,16 @@ class CubeRunnerCfg:
   goals: CubeGoalCfg = field(default_factory=CubeGoalCfg)
   reward: CubeRewardCfg = field(default_factory=CubeRewardCfg)
   wm: CubeWorldModelLearnerCfg = field(default_factory=CubeWorldModelLearnerCfg)
-  policy: BpttCfg | ActorCriticCfg = field(default_factory=ActorCriticPolicyLearnerCfg)
+  policy: BpttCfg | ActorCriticCfg = field(
+    default_factory=lambda: ActorCriticPolicyLearnerCfg(
+      rollout_grad_clip=5.0, rollout_grad_skip_ratio=20.0
+    )
+  )
+  """Cube defaults clip the rollout gradient apart from the BC anchor and skip
+  its spikes relative to recent norms: in a 20k-iteration GPU run the rollout
+  gradient spiked from ~1e2 to 1e5-1e6, scaled the anchor away under the
+  single global clip and collapsed the policy three times, and the typical
+  norm drifts upward as the world model sharpens."""
 
   wandb_project: str = "supermimic-cube"
   run_name: str | None = None
@@ -93,16 +102,29 @@ class CubeRunnerCfg:
   wm_warmup_iterations: int = 2_000
   """World-model-only iterations before the policy starts learning from
   imagination; the actor is behaviour-cloned meanwhile (``bc_pretrain``)."""
-  bc_weight: float = 10.0
+  bc_weight: float = 3.0
   """Weight of behaviour cloning on dataset actions in the policy loss (0
   disables). An expert-only dataset never shows failed grasps, so the world
   model cannot predict them and BPTT alone learns to exploit that; this anchor
   keeps the actor where the model is accurate (see ``CubeBCRegularizer``). On
-  ``cube_expert_2.h5``, 1 drifted from the data and degraded after ~1000
-  policy iterations while 10 kept improving on behaviour cloning."""
+  ``cube_expert_2.h5`` with the safeguards below, 20k-iteration GPU runs
+  reached 4.5-4.9 real goals per episode at 3, 3.8-4.7 at 1 and stayed near
+  behaviour cloning (3.6) at 10."""
   bc_pretrain: bool = True
   """Behaviour-clone the actor during ``wm_warmup_iterations``."""
   bc_pretrain_batch_size: int = 4096
+  dynamics_grad_decay: float = 1.0
+  """Scale of the gradient through each imagined world-model step (1 = full
+  BPTT). The forward rollout is unchanged. 0.98 cost ~0.9 real goals per
+  episode at ``bc_weight`` 3, so it is off by default."""
+  rollback_bc_mse: float = 1.2
+  """Restore the last healthy actor, critic and their optimizer state when
+  ``Policy/bc_mse`` exceeds this (0 disables). Every collapse started with
+  the policy leaving the demonstrations."""
+  snapshot_bc_mse: float = 0.6
+  """A policy update with ``Policy/bc_mse`` below this counts as healthy."""
+  snapshot_interval: int = 100
+  """Iterations between healthy snapshots."""
   log_interval: int = 50
   save_interval: int = 1_000
   eval_batch_size: int = 1024
@@ -157,6 +179,40 @@ def load_checkpoint(models: CubeModels, directory: str | Path, device: str) -> N
   print(f"[INFO] Loaded checkpoint from {directory}")
 
 
+class PolicyGuard:
+  """Snapshots of the actor, critic and their optimizer state, restored in place.
+
+  In place, so the tensors a captured policy update reads keep their addresses.
+  """
+
+  def __init__(
+    self, modules: list[nn.Module], optimizers: list[torch.optim.Optimizer]
+  ) -> None:
+    self.modules = modules
+    self.optimizers = optimizers
+    self._saved: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+  @property
+  def has_snapshot(self) -> bool:
+    return bool(self._saved)
+
+  def _tensors(self) -> list[torch.Tensor]:
+    tensors = [t for m in self.modules for t in m.state_dict().values()]
+    for optimizer in self.optimizers:
+      for state in optimizer.state.values():
+        tensors += [v for v in state.values() if torch.is_tensor(v)]
+    return tensors
+
+  @torch.no_grad()
+  def snapshot(self) -> None:
+    self._saved = [(t, t.detach().clone()) for t in self._tensors()]
+
+  @torch.no_grad()
+  def restore(self) -> None:
+    for live, saved in self._saved:
+      live.copy_(saved)
+
+
 class CubeRunner:
   def __init__(self, cfg: CubeRunnerCfg, device: str = "cuda:0") -> None:
     self.cfg = cfg
@@ -190,6 +246,7 @@ class CubeRunner:
       cfg.reward,
       device,
       with_bc=use_bc,
+      grad_decay=cfg.dynamics_grad_decay,
     )
     self.eval_env = CubeWorldModelEnv(
       self.dynamics,
@@ -218,6 +275,35 @@ class CubeRunner:
       self.policy_learner = BpttPolicyLearner(
         self.actor, self.wm_env, cfg.policy, device, regularizer
       )
+    learner = self.policy_learner
+    self.guard = PolicyGuard(
+      [self.actor, self.critic],
+      [*learner.actor_optimizers, *getattr(learner, "critic_optimizers", [])],
+    )
+    self.rollbacks = 0
+    self._last_snapshot: int | None = None
+
+  def guard_policy(self, it: int, policy_logs: dict[str, torch.Tensor]) -> None:
+    """Roll back to the last healthy policy when the BC error jumps; snapshot
+    healthy ones every ``snapshot_interval`` iterations."""
+    cfg = self.cfg
+    if cfg.rollback_bc_mse <= 0.0 or "Policy/bc_mse" not in policy_logs:
+      return
+    bc_mse = float(policy_logs["Policy/bc_mse"])
+    if bc_mse > cfg.rollback_bc_mse and self.guard.has_snapshot:
+      self.guard.restore()
+      self.rollbacks += 1
+      print(
+        f"[WARN] Iteration {it}: Policy/bc_mse {bc_mse:.3f} > "
+        f"{cfg.rollback_bc_mse}; restored the snapshot from iteration "
+        f"{self._last_snapshot} (rollback {self.rollbacks})",
+        flush=True,
+      )
+    elif bc_mse < cfg.snapshot_bc_mse and (
+      self._last_snapshot is None or it - self._last_snapshot >= cfg.snapshot_interval
+    ):
+      self.guard.snapshot()
+      self._last_snapshot = it
 
   def bc_pretrain_step(self) -> dict[str, torch.Tensor]:
     """One behaviour-cloning step on dataset actions, with the policy's optimizers."""
@@ -378,7 +464,9 @@ class CubeRunner:
 
       if it >= cfg.wm_warmup_iterations:
         start = time.time()
-        logs.update(self.policy_learner.update())
+        policy_logs = self.policy_learner.update()
+        logs.update(policy_logs)
+        self.guard_policy(it, policy_logs)
         policy_time += time.time() - start
       elif cfg.bc_pretrain:
         start = time.time()
@@ -393,6 +481,7 @@ class CubeRunner:
           torch.stack([v.float() for v in logs.values()]).tolist() if logs else []
         )
         row = dict(zip(logs.keys(), values, strict=True)) | metrics
+        row["Policy/rollbacks"] = float(self.rollbacks)
         row |= {
           "Perf/wm_learning_time": wm_time,
           "Perf/policy_learning_time": policy_time,

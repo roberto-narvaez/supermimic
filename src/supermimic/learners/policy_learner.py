@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -36,6 +37,24 @@ class BpttPolicyLearnerCfg:
   survival_masking: bool = True
   beta2: float = 0.95  # faster Adam EMA recovery after gradient spikes
   grad_clip_value: float = 0.1  # per-parameter gradient element clipping
+  rollout_grad_clip: float = 0.0
+  """Clip the rollout-return gradient to this norm on its own, before the
+  regularizer's gradient joins it; otherwise one global clip of the summed
+  gradient lets a spike in the return scale the regularizer away. 0 keeps the
+  single global clip."""
+  rollout_grad_skip: float = 0.0
+  """Drop the rollout-return gradient of an update whose norm (before
+  clipping) exceeds this, keeping the regularizer's; 0 disables. Spikes of
+  backprop through a learned model point nowhere useful."""
+  rollout_grad_skip_ratio: float = 0.0
+  """Also drop the rollout-return gradient when its norm exceeds this multiple
+  of a running geometric mean of recent kept norms; 0 disables. Unlike
+  ``rollout_grad_skip`` it follows the norm's drift as the world model
+  sharpens."""
+  rollout_grad_ema: float = 0.99
+  """Decay of the running mean of log rollout-gradient norms."""
+  rollout_grad_skip_warmup: int = 50
+  """Updates that only feed the running mean before relative skips start."""
 
 
 @dataclass
@@ -88,6 +107,10 @@ class BpttPolicyLearner:
     self._rollout_actor = (
       torch.compile(self.actor) if torch.device(device).type == "cuda" else self.actor
     )
+    # Running mean of log rollout-gradient norms (relative spike skipping),
+    # updated in place inside the captured update.
+    self._log_norm_ema = torch.zeros((), device=device)
+    self._log_norm_count = torch.zeros((), device=device)
     self._captured_update = CapturedUpdate(self._update_from, self._graph_state)
 
   def update(self) -> dict[str, torch.Tensor]:
@@ -125,20 +148,98 @@ class BpttPolicyLearner:
       obs = next_obs
     ret = ret + self._bootstrap(obs, survival, term_prob)
     loss = (-ret + aux_loss).mean()
+    reg_loss: torch.Tensor | None = None
     reg_stats: dict[str, torch.Tensor] = {}
     if self.regularizer is not None:
       reg_loss, reg_stats = self.regularizer(self.actor, start)
-      loss = loss + reg_loss
-    grad_norm = _optimize_step(
-      self.actor_optimizers, loss, self.actor_params, 1.0, cfg.grad_clip_value
-    )
+    if (
+      cfg.rollout_grad_clip > 0.0
+      or cfg.rollout_grad_skip > 0.0
+      or cfg.rollout_grad_skip_ratio > 0.0
+    ):
+      grad_norm, step_stats = self._separate_clip_step(loss, reg_loss)
+    else:
+      step_stats = {}
+      if reg_loss is not None:
+        loss = loss + reg_loss
+      grad_norm = _optimize_step(
+        self.actor_optimizers, loss, self.actor_params, 1.0, cfg.grad_clip_value
+      )
     return {
       "return": ret.mean().detach(),
       "grad_norm": grad_norm,
       **self._fit_critic(rollout, obs),
       **getattr(self.actor, "auxiliary_stats", lambda: {})(),
       **reg_stats,
+      **step_stats,
     }
+
+  def _separate_clip_step(
+    self, rollout_loss: torch.Tensor, reg_loss: torch.Tensor | None
+  ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Actor step with the rollout gradient clipped / skipped on its own.
+
+    Branch-free so it stays capturable: a skipped rollout gradient is scaled
+    by zero, and the regularizer's gradient is then added unscaled. Returns
+    the rollout gradient's norm before clipping (comparable to ``grad_norm``
+    of the single-clip step) and the skip indicator.
+    """
+    cfg = self.cfg
+    params = self.actor_params
+
+    def grads_of(loss: torch.Tensor) -> list[torch.Tensor]:
+      grads = torch.autograd.grad(loss, params, allow_unused=True)
+      return [
+        torch.zeros_like(p) if g is None else g
+        for p, g in zip(params, grads, strict=True)
+      ]
+
+    rollout_grads = grads_of(rollout_loss)
+    rollout_norm = torch.linalg.vector_norm(
+      torch.stack([torch.linalg.vector_norm(g) for g in rollout_grads])
+    )
+    scale = torch.ones_like(rollout_norm)
+    if cfg.rollout_grad_clip > 0.0:
+      scale = (cfg.rollout_grad_clip / (rollout_norm + 1e-6)).clamp(max=1.0)
+    skipped = torch.zeros_like(rollout_norm)
+    if cfg.rollout_grad_skip > 0.0:
+      skipped = (rollout_norm > cfg.rollout_grad_skip).to(rollout_norm.dtype)
+    stats: dict[str, torch.Tensor] = {}
+    if cfg.rollout_grad_skip_ratio > 0.0:
+      skipped, stats = self._relative_skip(rollout_norm.detach(), skipped)
+    scale = scale * (1.0 - skipped)
+    grads = [g * scale for g in rollout_grads]
+    if reg_loss is not None:
+      grads = [g + r for g, r in zip(grads, grads_of(reg_loss), strict=True)]
+    _optimize_step(
+      self.actor_optimizers,
+      None,
+      params,
+      1.0,
+      cfg.grad_clip_value,
+      grads=grads,
+    )
+    return rollout_norm.detach(), {"rollout_skipped": skipped.detach(), **stats}
+
+  def _relative_skip(
+    self, norm: torch.Tensor, skipped: torch.Tensor
+  ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Skip a norm above ``ratio`` times the running geometric mean; kept norms
+    update the mean. Branch-free and in place so it stays capturable."""
+    cfg = self.cfg
+    log_norm = torch.log(norm.clamp(min=1e-12))
+    count = self._log_norm_count
+    ema = torch.where(count > 0, self._log_norm_ema, log_norm)
+    armed = (count >= cfg.rollout_grad_skip_warmup).to(norm.dtype)
+    spike = (log_norm > ema + math.log(cfg.rollout_grad_skip_ratio)).to(norm.dtype)
+    skipped = torch.maximum(skipped, armed * spike)
+    keep = 1.0 - skipped
+    decay = cfg.rollout_grad_ema
+    self._log_norm_ema.copy_(
+      keep * (decay * ema + (1.0 - decay) * log_norm) + (1.0 - keep) * ema
+    )
+    self._log_norm_count.add_(1.0)
+    return skipped, {"rollout_grad_norm_mean": torch.exp(self._log_norm_ema).detach()}
 
   def _bootstrap(
     self, obs: TensorDict, survival: torch.Tensor, term_prob: torch.Tensor
@@ -158,7 +259,10 @@ class BpttPolicyLearner:
     """What the captured update reads that Python can rebind."""
     wm = self.wm_env
     modules = [self.actor, wm.dynamics, wm.representation]
-    return graph_state(modules, self.actor_optimizers)
+    return graph_state(modules, self.actor_optimizers) + [
+      self._log_norm_ema,
+      self._log_norm_count,
+    ]
 
 
 class ActorCriticPolicyLearner(BpttPolicyLearner):
